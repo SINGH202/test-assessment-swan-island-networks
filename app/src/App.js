@@ -1,28 +1,154 @@
-import React, { useState, useEffect, useRef } from 'react';
+import React, { useState, useEffect, useRef, useCallback } from 'react';
 import axios from 'axios';
+import Pusher from 'pusher-js';
+import useDebouncedValue from './hooks/useDebouncedValue';
 import './App.css';
 
 const API_BASE_URL = process.env.REACT_APP_API_URL || 'http://localhost:3001';
+const PUSHER_KEY = process.env.REACT_APP_PUSHER_KEY;
+const PUSHER_CLUSTER = process.env.REACT_APP_PUSHER_CLUSTER;
+const PUSHER_CHANNEL = 'chat-channel';
+
+function messageMatchesSearch(msg, term) {
+  const lowerTerm = term.toLowerCase();
+  return (
+    msg.username.toLowerCase().includes(lowerTerm) ||
+    (msg.message && msg.message.toLowerCase().includes(lowerTerm))
+  );
+}
 
 function App() {
   const [messages, setMessages] = useState([]);
+  const [searchResults, setSearchResults] = useState([]);
+  const [searchQuery, setSearchQuery] = useState('');
   const [username, setUsername] = useState('');
   const [messageText, setMessageText] = useState('');
   const [selectedImage, setSelectedImage] = useState(null);
   const [imagePreview, setImagePreview] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [searchLoading, setSearchLoading] = useState(false);
   const [error, setError] = useState('');
+  const [searchError, setSearchError] = useState('');
   const messagesEndRef = useRef(null);
   const fileInputRef = useRef(null);
+  const searchAbortRef = useRef(null);
+  const debouncedSearchQuery = useDebouncedValue(searchQuery, 300);
+
+  const isSearching = debouncedSearchQuery.trim().length > 0;
+  const displayedMessages = isSearching ? searchResults : messages;
+
+  const appendMessage = useCallback((newMessage) => {
+    setMessages((prev) => {
+      if (prev.some((msg) => msg.id === newMessage.id)) {
+        return prev;
+      }
+      return [...prev, newMessage];
+    });
+  }, []);
+
+  const removeMessage = useCallback((messageId) => {
+    setMessages((prev) => prev.filter((msg) => msg.id !== messageId));
+    setSearchResults((prev) => prev.filter((msg) => msg.id !== messageId));
+  }, []);
+
+  const handleNewMessageEvent = useCallback((newMessage) => {
+    appendMessage(newMessage);
+
+    setSearchResults((prev) => {
+      const term = debouncedSearchQuery.trim();
+      if (!term || !messageMatchesSearch(newMessage, term)) {
+        return prev;
+      }
+      if (prev.some((msg) => msg.id === newMessage.id)) {
+        return prev;
+      }
+      return [newMessage, ...prev];
+    });
+  }, [appendMessage, debouncedSearchQuery]);
 
   useEffect(() => {
     fetchMessages();
   }, []);
 
-  // Auto-scroll to bottom when new messages arrive
   useEffect(() => {
-    scrollToBottom();
-  }, [messages]);
+    if (!PUSHER_KEY || !PUSHER_CLUSTER) {
+      return undefined;
+    }
+
+    const pusher = new Pusher(PUSHER_KEY, {
+      cluster: PUSHER_CLUSTER,
+    });
+
+    const channel = pusher.subscribe(PUSHER_CHANNEL);
+
+    channel.bind('new-message', handleNewMessageEvent);
+    channel.bind('message-deleted', (data) => {
+      removeMessage(data.id);
+    });
+
+    return () => {
+      channel.unbind_all();
+      channel.unsubscribe();
+      pusher.disconnect();
+    };
+  }, [handleNewMessageEvent, removeMessage]);
+
+  useEffect(() => {
+    if (!isSearching) {
+      setSearchResults([]);
+      setSearchError('');
+      setSearchLoading(false);
+      if (searchAbortRef.current) {
+        searchAbortRef.current.abort();
+        searchAbortRef.current = null;
+      }
+      return undefined;
+    }
+
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+
+    const fetchSearchResults = async () => {
+      try {
+        setSearchLoading(true);
+        setSearchError('');
+
+        const response = await axios.get(`${API_BASE_URL}/api/messages/search`, {
+          params: { q: debouncedSearchQuery.trim() },
+          signal: controller.signal,
+        });
+
+        if (!controller.signal.aborted) {
+          setSearchResults(response.data.messages || []);
+        }
+      } catch (err) {
+        if (axios.isCancel(err) || err.name === 'CanceledError' || err.code === 'ERR_CANCELED') {
+          return;
+        }
+        if (!controller.signal.aborted) {
+          setSearchError('Failed to search messages');
+          setSearchResults([]);
+          console.error('Error searching messages:', err);
+        }
+      } finally {
+        if (!controller.signal.aborted) {
+          setSearchLoading(false);
+        }
+      }
+    };
+
+    fetchSearchResults();
+
+    return () => {
+      controller.abort();
+    };
+  }, [debouncedSearchQuery, isSearching]);
+
+  useEffect(() => {
+    if (!isSearching) {
+      scrollToBottom();
+    }
+  }, [messages, isSearching]);
 
   const scrollToBottom = () => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
@@ -114,14 +240,17 @@ function App() {
 
       setMessageText('');
 
-      // Refresh messages to show the new one
       if (createdMessage) {
-        setMessages((prev) => {
-          if (prev.some((msg) => msg.id === createdMessage.id)) {
-            return prev;
-          }
-          return [...prev, createdMessage];
-        });
+        appendMessage(createdMessage);
+
+        if (isSearching && messageMatchesSearch(createdMessage, debouncedSearchQuery.trim())) {
+          setSearchResults((prev) => {
+            if (prev.some((msg) => msg.id === createdMessage.id)) {
+              return prev;
+            }
+            return [createdMessage, ...prev];
+          });
+        }
       }
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to send message');
@@ -138,7 +267,7 @@ function App() {
 
     try {
       await axios.delete(`${API_BASE_URL}/api/messages/${messageId}`);
-      setMessages((prev) => prev.filter((msg) => msg.id !== messageId));
+      removeMessage(messageId);
     } catch (err) {
       setError(err.response?.data?.error || 'Failed to delete message');
       console.error('Error deleting message:', err);
@@ -150,6 +279,60 @@ function App() {
     return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   };
 
+  const renderMessageList = () => {
+    if (isSearching) {
+      if (searchLoading) {
+        return <div className="loading">Searching messages...</div>;
+      }
+
+      if (searchError) {
+        return <div className="search-error">{searchError}</div>;
+      }
+
+      if (displayedMessages.length === 0) {
+        return <div className="no-messages">No messages match your search.</div>;
+      }
+    } else if (loading && messages.length === 0) {
+      return <div className="loading">Loading messages...</div>;
+    } else if (displayedMessages.length === 0) {
+      return (
+        <div className="no-messages">
+          No messages yet. Start the conversation!
+        </div>
+      );
+    }
+
+    return displayedMessages.map((msg) => (
+      <div key={msg.id} className="message-item">
+        <div className="message-header">
+          <span className="message-username">{msg.username}</span>
+          <span className="message-time">{formatTime(msg.created_at)}</span>
+        </div>
+        {msg.image_url && (
+          <div className="message-image">
+            <img
+              src={`${API_BASE_URL}${msg.image_url}`}
+              alt="Shared"
+              onError={(e) => {
+                e.target.style.display = 'none';
+              }}
+            />
+          </div>
+        )}
+        {msg.message && (
+          <div className="message-text">{msg.message}</div>
+        )}
+        <button
+          className="delete-message-btn"
+          onClick={() => handleDeleteMessage(msg.id)}
+          title="Delete message"
+        >
+          ×
+        </button>
+      </div>
+    ));
+  };
+
   return (
     <div className="App">
       <header className="App-header">
@@ -158,45 +341,24 @@ function App() {
       </header>
 
       <main className="chat-container">
-        <div className="chat-messages" id="messages-container">
-          {loading && messages.length === 0 ? (
-            <div className="loading">Loading messages...</div>
-          ) : messages.length === 0 ? (
-            <div className="no-messages">
-              No messages yet. Start the conversation!
-            </div>
-          ) : (
-            messages.map((msg) => (
-              <div key={msg.id} className="message-item">
-                <div className="message-header">
-                  <span className="message-username">{msg.username}</span>
-                  <span className="message-time">{formatTime(msg.created_at)}</span>
-                </div>
-                {msg.image_url && (
-                  <div className="message-image">
-                    <img 
-                      src={`${API_BASE_URL}${msg.image_url}`} 
-                      alt="Shared" 
-                      onError={(e) => {
-                        e.target.style.display = 'none';
-                      }}
-                    />
-                  </div>
-                )}
-                {msg.message && (
-                  <div className="message-text">{msg.message}</div>
-                )}
-                <button
-                  className="delete-message-btn"
-                  onClick={() => handleDeleteMessage(msg.id)}
-                  title="Delete message"
-                >
-                  ×
-                </button>
-              </div>
-            ))
+        <div className="search-bar">
+          <input
+            type="text"
+            placeholder="Search messages by username or text..."
+            value={searchQuery}
+            onChange={(e) => setSearchQuery(e.target.value)}
+            aria-label="Search messages"
+          />
+          {isSearching && !searchLoading && !searchError && (
+            <span className="search-status">
+              {displayedMessages.length} result{displayedMessages.length === 1 ? '' : 's'}
+            </span>
           )}
-          <div ref={messagesEndRef} />
+        </div>
+
+        <div className="chat-messages" id="messages-container">
+          {renderMessageList()}
+          {!isSearching && <div ref={messagesEndRef} />}
         </div>
 
         <form className="chat-input-form" onSubmit={handleSendMessage}>
