@@ -3,6 +3,7 @@ const router = express.Router();
 const Message = require('../models/Message');
 const upload = require('../middleware/upload');
 const path = require('path');
+const { triggerNewMessage, triggerMessageDeleted } = require('../config/pusher');
 
 // Get all messages
 router.get('/', async (req, res) => {
@@ -39,6 +40,8 @@ router.post('/', async (req, res) => {
 
     const newMessage = await Message.create(username, message.trim());
 
+    await triggerNewMessage(newMessage);
+
     res.status(201).json({ success: true, message: newMessage });
   } catch (error) {
     console.error('Error creating message:', error);
@@ -71,6 +74,8 @@ router.post('/with-image', upload.single('image'), async (req, res) => {
 
     const newMessage = await Message.create(username, messageText, imageUrl);
 
+    await triggerNewMessage(newMessage);
+
     res.status(201).json({ success: true, message: newMessage });
   } catch (error) {
     console.error('Error creating message with image:', error);
@@ -88,6 +93,26 @@ router.post('/with-image', upload.single('image'), async (req, res) => {
       success: false, 
       error: error.message || 'Failed to create message with image' 
     });
+  }
+});
+
+// Search messages
+router.get('/search', async (req, res) => {
+  try {
+    const term = (req.query.q || '').trim();
+
+    if (!term) {
+      return res.status(400).json({
+        success: false,
+        error: 'Search query (q) is required and cannot be empty',
+      });
+    }
+
+    const messages = await Message.search(term, 100);
+    res.json({ success: true, messages, count: messages.length });
+  } catch (error) {
+    console.error('Error searching messages:', error);
+    res.status(500).json({ success: false, error: 'Failed to search messages' });
   }
 });
 
@@ -121,6 +146,8 @@ router.delete('/:id', async (req, res) => {
         error: 'Message not found' 
       });
     }
+
+    await triggerMessageDeleted(deletedMessage.id);
 
     res.json({ success: true, message: 'Message deleted successfully' });
   } catch (error) {

@@ -1,0 +1,17 @@
+.DS_Store
+*.log
+
+# Dependencies
+node_modules/
+
+# Environment files
+.env
+.env.local
+.env.*.local
+
+# Build output
+app/build/
+
+# Uploads (runtime files)
+api/uploads/*
+!api/uploads/.gitkeep
